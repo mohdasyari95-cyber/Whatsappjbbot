@@ -1,99 +1,70 @@
 
 import os
-import requests
 import subprocess
 import tempfile
-import threading
-from flask import Flask, request
+from flask import Flask, request, send_file, render_template_string
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 110 * 1024 * 1024
 
-TOKEN = os.environ["BOT_TOKEN"]
-API = f"https://api.telegram.org/bot{TOKEN}"
+PAGE = """
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WhatsApp HD Processor</title>
+</head>
+<body style="font-family:Arial;text-align:center;padding:25px">
+<h2>WhatsApp HD Processor</h2>
+<p>Select your video (maximum 100MB)</p>
+<form action="/process" method="post" enctype="multipart/form-data">
+<input type="file" name="video" accept="video/*" required>
+<br><br>
+<button type="submit">Upload & Process HD</button>
+</form>
+</body>
+</html>
+"""
 
-def send_message(chat_id, text):
-    requests.post(f"{API}/sendMessage", json={
-        "chat_id": chat_id,
-        "text": text
-    })
+@app.route("/")
+def home():
+    return render_template_string(PAGE)
 
-def process_video(chat_id, file_id):
+@app.route("/process", methods=["POST"])
+def process():
+    video = request.files.get("video")
+    if not video or not video.filename:
+        return "Please select a video", 400
+
     with tempfile.TemporaryDirectory() as folder:
-        source = f"{folder}/input.mp4"
-        output = f"{folder}/output.mp4"
+        source = os.path.join(folder, "input")
+        output = os.path.join(folder, "WhatsApp_HD.mp4")
+        video.save(source)
 
-        info = requests.get(
-            f"{API}/getFile",
-            params={"file_id": file_id}
-        ).json()
-
-        if not info.get("ok"):
-            send_message(chat_id, "Maaf, tak dapat membaca video.")
-            return
-
-        file_path = info["result"]["file_path"]
-        url = f"https://api.telegram.org/file/bot{TOKEN}/{file_path}"
-
-        video = requests.get(url)
-        with open(source, "wb") as f:
-            f.write(video.content)
-
-        subprocess.run([
+        command = [
             "ffmpeg", "-y", "-i", source,
-            "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease",
+            "-map", "0:v:0", "-map", "0:a?",
             "-c:v", "libx264", "-preset", "veryfast",
-            "-crf", "20", "-pix_fmt", "yuv420p",
+            "-crf", "18", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart",
             output
-        ], check=True)
+        ]
 
-        with open(output, "rb") as f:
-            result = requests.post(
-                f"{API}/sendVideo",
-                data={"chat_id": chat_id},
-                files={"video": f}
-            )
+        result = subprocess.run(command, capture_output=True)
 
-        if not result.ok:
-            send_message(chat_id, "Video siap diproses tetapi gagal dihantar.")
+        if result.returncode != 0:
+            return "Video processing failed. Please try another video.", 500
 
-def handle_update(update):
-    message = update.get("message", {})
-    chat_id = message.get("chat", {}).get("id")
+        return send_file(
+            output,
+            as_attachment=True,
+            download_name="WhatsApp_HD.mp4"
+        )
 
-    if not chat_id:
-        return
-
-    video = message.get("video")
-
-    if video:
-        if video.get("file_size", 0) > 20 * 1024 * 1024:
-            send_message(chat_id, "Video terlalu besar. Had sementara ialah 20MB.")
-            return
-
-        send_message(chat_id, "Video diterima! Sedang proses HD... 🎬")
-        threading.Thread(
-            target=process_video,
-            args=(chat_id, video["file_id"]),
-            daemon=True
-        ).start()
-    else:
-        send_message(chat_id, "Hantar video kepada saya untuk diproses.")
-
-@app.route("/", methods=["GET"])
-def home():
-    return "WhatsApp HD Bot is running!"
-
-@app.route("/webhook", methods=["POST"])
-def webhook():
-    update = request.get_json(silent=True) or {}
-    threading.Thread(
-        target=handle_update,
-        args=(update,),
-        daemon=True
-    ).start()
-    return "OK", 200
+@app.errorhandler(413)
+def too_large(error):
+    return "Video exceeds the 100MB limit.", 413
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
